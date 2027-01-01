@@ -90,6 +90,14 @@ post_patch() {
 }
 
 _tdesktop_rust_build() {
+	# Canonicalize CARGO_HOME: under ethereal chroot, /host is a symlink to
+	# $XBPS_HOSTDIR, which breaks askama_derive's relative path resolution in
+	# uniffi_bindgen (traversing ".." past the symlink target hits /work/work/...).
+	if [ -n "${CARGO_HOME:-}" ]; then
+		mkdir -p "$CARGO_HOME"
+		export CARGO_HOME="$(readlink -f "$CARGO_HOME")"
+	fi
+
 	cd "${wrksrc}/tdesktop_rust"
 	install -Dm644 "$FILESDIR/tdesktop-rust.lib.rs" "${wrksrc}/tdesktop_rust/src/lib.rs"
 

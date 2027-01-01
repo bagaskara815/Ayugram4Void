@@ -404,6 +404,7 @@ class RepoConventionsTests(unittest.TestCase):
         self.assertIn('build_wrksrc="AyuGramDesktop-${version}-full"', tpl)
         self.assertIn("-DTDESKTOP_CARGO=/usr/bin/cargo", tpl)
         self.assertIn("-DDESKTOP_APP_USE_PACKAGED_FONTS=ON", tpl)
+        self.assertIn('export CARGO_HOME="$(readlink -f "$CARGO_HOME")"', tpl)
 
         distfiles_match = re.search(r'^distfiles="([^"]+)"', tpl, re.MULTILINE)
         self.assertIsNotNone(distfiles_match)
