@@ -445,6 +445,7 @@ class RepoConventionsTests(unittest.TestCase):
         steps = build_job["steps"]
         self.assertEqual(steps[0]["run"]["shell"], "/bin/sh -eu")
         self.assertNotIn("xbps-install -y bash", steps[0]["run"]["command"])
+        self.assertIn("patch --version", steps[0]["run"]["command"])
         self.assertEqual(steps[1], "checkout")
         self.assertEqual(steps[2]["run"]["name"], "Preflight credentials and signing key")
 

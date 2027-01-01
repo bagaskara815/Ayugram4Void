@@ -96,7 +96,11 @@ jobs:
             sed -i 's|repo-default|repo-ci|g' /etc/xbps.d/*-repository-*.conf
             xbps-install -Syu xbps || true
             xbps-install -Syu
-            xbps-install -y git openssh curl ca-certificates jq tar gzip zstd python3 openssl
+            xbps-install -y git openssh curl ca-certificates jq tar gzip zstd python3 openssl patch
+            command -v patch && patch --version
+            for tool in patch diff file make awk gcc; do
+              command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: missing required build tool: $tool" >&2; exit 1; }
+            done
             git config --global --add safe.directory '*'
 
       - checkout
@@ -137,6 +141,9 @@ jobs:
             } >> etc/conf
             ln -s / masterdir
 
+            echo "Build tools check:"
+            echo "PATH=$PATH"
+            command -v patch && patch --version
             /bin/bash ./xbps-src binary-bootstrap
             ./xbps-src -j"${BUILD_JOBS}" -H /work/hostdir pkg ayugram-desktop
 
