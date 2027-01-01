@@ -1,29 +1,26 @@
 # ayugram4void
 
-Personal Void Linux (`x86_64-glibc`) packaging for [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop), built on CircleCI and published to GitHub Releases.
+Personal Void Linux (`x86_64-glibc`) packaging for [AyuGram Desktop](https://github.com/AyuGram/AyuGramDesktop), built on CircleCI and published as a signed rolling `xbps-repo` GitHub Release (following the same repository hosting pattern as [bagaskara815/debport](https://github.com/bagaskara815/debport)).
 
-Based on patterns from [guincalo/ayugram-template-void](https://github.com/guincalo/ayugram-template-void) and Void's official [telegram-desktop](https://github.com/void-linux/void-packages/tree/master/srcpkgs/telegram-desktop) template, updated for AyuGram Desktop `7.6.0` (Rust `tdesktop_rust` pipeline, `distfiles` + SHA256 checksums, multi-dep ABI tracking, no `libboost_regex`, no stale `codegen` pin).
+Updated for AyuGram Desktop `7.6.0` with the Rust `tdesktop_rust` build pipeline, `distfiles` + SHA256 checksums, multi-dep ABI tracking, no `libboost_regex`, and no stale `codegen` pin.
 
-## Install from Releases
+## Quick Start (Install & Auto-Update)
 
-1. Download the `.x86_64.xbps` file and `SHA256SUMS` (plus `.sig2` if signing is enabled) from the GitHub **Releases** page.
-2. Verify and install:
+Register the repository once, then install and update alongside the rest of Void Linux:
 
-```bash
-sha256sum -c SHA256SUMS
-xbps-rindex -a ayugram-desktop-*.x86_64.xbps
-sudo xbps-install --repository="$PWD" ayugram-desktop
+```sh
+echo "repository=https://github.com/bagaskara815/Ayugram4Void/releases/download/xbps-repo" | sudo tee /etc/xbps.d/ayugram4void.conf
+sudo xbps-install -Syu
+sudo xbps-install -S ayugram-desktop
 ```
 
-To update later, replace the files in the same directory, re-run `xbps-rindex -a *.xbps`, and run:
+Accept the repository signing key fingerprint on first sync. After that, `sudo xbps-install -Syu` keeps `ayugram-desktop` up to date automatically.
 
-```bash
-sudo xbps-install --repository="$PWD" -u ayugram-desktop
-```
+> The GitHub repository must remain **public** so `xbps-install` can fetch signed release assets anonymously.
 
 ## Build Locally (Void Linux)
 
-```bash
+```sh
 git clone --depth=1 https://github.com/void-linux/void-packages.git
 cp -r srcpkgs/ayugram-desktop void-packages/srcpkgs/
 cd void-packages
@@ -34,14 +31,22 @@ sudo xbps-install -R hostdir/binpkgs ayugram-desktop
 
 ## CircleCI Setup
 
-All CI lives in [.circleci/config.yml](.circleci/config.yml) (no GitHub Actions workflows).
+All CI lives in [.circleci/config.yml](.circleci/config.yml) (no GitHub Actions workflows, no `binaries` git branch).
 
-### 1. Environment Variables (Project Settings -> Environment Variables)
+### 1. Project Environment Variables
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `GITHUB_TOKEN` | Yes (for Releases & scheduled commits) | Fine-grained GitHub PAT with `Contents: read/write` scoped to your fork. |
-| `XBPS_PRIV_KEY` | Optional | RSA private key PEM for detached `.xbps.sig2` signing via `xbps-rindex -S`. If omitted, packages ship unsigned with `SHA256SUMS`. |
+| `GH_TOKEN` | Yes | GitHub PAT with `Contents: read/write` (or classic `repo`) for publishing `xbps-repo` release assets and pushing scheduled update commits. |
+| `XBPS_PRIVKEY` | Yes | Unencrypted RSA private key (raw PEM or base64-encoded PEM) used by `xbps-rindex --sign` and `xbps-rindex --sign-pkg`. Same format as `debport`. |
+
+To generate a fresh signing key if you do not want to reuse an existing one:
+
+```sh
+openssl genrsa -out xbps-priv.pem 4096
+```
+
+Do not commit `xbps-priv.pem`. Store its contents (or `base64 -w0 xbps-priv.pem`) in CircleCI's `XBPS_PRIVKEY` environment variable.
 
 ### 2. Scheduled Update Check (Project Settings -> Triggers -> Scheduled Pipelines)
 
@@ -53,20 +58,27 @@ Create a daily scheduled pipeline on `main` with pipeline parameter:
 
 When `check_upstream` is `true`, CircleCI runs only the lightweight `check_upstream` job (`cimg/python:3.12`, `small`):
 - Compares Void's `x86_64-repodata` versions for all packages in `srcpkgs/ayugram-desktop/dep_versions` (`abseil-cpp`, `ada`, `libavcodec6`, `libprotobuf-lite`, `libtd`, `qt6-core`).
-- Compares the latest `AyuGram/AyuGramDesktop` release tag and tarball digest.
+- Compares the latest `AyuGram/AyuGramDesktop` release tag and source tarball digest.
 - Parses the 6 Rust dependency commit SHAs from `Telegram/build/prepare/prepare.py` when the upstream version changes (or when triggered with `sync_rust: true`).
-- Commits `template` and `dep_versions` to `main` via `GITHUB_TOKEN`, which triggers the `ci-build` workflow.
+- Commits `template` and `dep_versions` to `main` via `GH_TOKEN`, which triggers `ci-build`.
 
-### 3. Resource Class & Parallelism Notes
+### 3. Safe Rolling Release Flow
+
+1. `Preflight` validates `GH_TOKEN` and `XBPS_PRIVKEY` before cloning `void-packages` or compiling.
+2. Build runs without the signing key on disk.
+3. After packaging, `xbps-rindex -a`, `--sign`, and `--sign-pkg` generate and sign `x86_64-repodata` and `*.sig2`, then `xbps-query -R` verifies local resolution.
+4. `scripts/publish_release.py` uploads the new `.x86_64.xbps` and `.sig2` **before** swapping `x86_64-repodata`, verifies the live public `releases/download/xbps-repo` assets (byte-for-byte `x86_64-repodata` SHA256, `pkgver`, `filename-sha256`, signature metadata, and anonymous HTTP `200`/`206` checks), and **only then** deletes superseded `.x86_64.xbps` / `.sig2` assets.
+
+### 4. Resource Class & Parallelism Notes
 
 - Default is Docker `resource_class: large` (4 vCPU / 8 GB RAM, 20 credits/min) with `build_jobs: 3`.
-- Never use `nproc` inside CircleCI Docker executors; it reports host CPUs rather than the container quota and causes OOM kills during C++/Rust linking.
-- If linking hits OOM on `large`, trigger the pipeline with `resource_class: "xlarge"` (8 vCPU / 16 GB RAM, 40 credits/min) and `build_jobs: 4` or `6` (or lower `build_jobs: 2` on `large`).
+- Parallel jobs are pinned via `build_jobs` instead of host CPU auto-detection (`nproc` in Docker executors reports host CPUs and causes OOM kills during C++/Rust linking).
+- If linking hits OOM on `large`, trigger with `resource_class: "xlarge"` (8 vCPU / 16 GB RAM, 40 credits/min) and `build_jobs: 4` or `6` (or lower `build_jobs: 2` on `large`).
 - CircleCI hard-limits any single job to 5 hours (`300m`).
 
 ## Local Validation
 
-```bash
+```sh
 python3 -m unittest discover -s tests -v
 python3 scripts/check_update.py --dry-run
 ```

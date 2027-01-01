@@ -44,7 +44,7 @@ def _headers(accept: str | None = None) -> dict[str, str]:
     headers = {"User-Agent": "ayugram4void-updater/1.0"}
     if accept:
         headers["Accept"] = accept
-    token = os.environ.get("GITHUB_TOKEN")
+    token = os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers

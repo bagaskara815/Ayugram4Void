@@ -1,13 +1,14 @@
-"""Run with: python3 -m unittest discover -s tests -v (requires PyYAML, bash, zstd, jq)."""
+"""Run with: python3 -m unittest discover -s tests -v (requires PyYAML, bash, zstd, jq, openssl)."""
 
 from __future__ import annotations
 
+import base64
 import io
-import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import stat
 import subprocess
 import sys
 import tarfile
@@ -20,13 +21,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import check_update  # noqa: E402
+import prepare_signing_key  # noqa: E402
 import publish_release  # noqa: E402
 
 
-def make_repodata_zst(index: dict) -> bytes:
+def make_repodata_zst(index: dict, meta: dict | None = None) -> bytes:
     buf = io.BytesIO()
+    meta_doc = meta if meta is not None else {"ignored": True}
     with tarfile.open(fileobj=buf, mode="w") as tar:
-        for name, data in (("index.plist", index), ("index-meta.plist", {"ignored": True})):
+        for name, data in (("index.plist", index), ("index-meta.plist", meta_doc)):
             body = plistlib.dumps(data)
             info = tarfile.TarInfo(name)
             info.size = len(body)
@@ -93,13 +96,10 @@ class CheckUpdateTests(unittest.TestCase):
         self.assertEqual(check_update.parse_upstream_release(payload)[0], "7.6.1")
         self.assertEqual(check_update.parse_upstream_release(payload)[2], sha)
 
-        payload_no_asset = {"tag_name": "v7.6.1", "assets": []}
         with self.assertRaises(ValueError):
-            check_update.parse_upstream_release(payload_no_asset)
-
-        payload_bad_tag = {"tag_name": None, "assets": []}
+            check_update.parse_upstream_release({"tag_name": "v7.6.1", "assets": []})
         with self.assertRaises(ValueError):
-            check_update.parse_upstream_release(payload_bad_tag)
+            check_update.parse_upstream_release({"tag_name": None, "assets": []})
 
     def test_compute_updates_noop(self):
         new_tpl, new_deps, info = check_update.compute_updates(
@@ -246,27 +246,153 @@ class DepsGuardTests(unittest.TestCase):
         self.assertNotEqual(self.run_hook("# only comments\n", ok_pkgs).returncode, 0)
 
 
+class SigningKeyTests(unittest.TestCase):
+    def test_prepare_raw_escaped_quoted_and_base64_rsa_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src.pem"
+            subprocess.run(
+                ["openssl", "genrsa", "-out", str(src), "2048"],
+                check=True,
+                capture_output=True,
+            )
+            raw_pem = src.read_text(encoding="ascii")
+            escaped_quoted = '"' + raw_pem.replace("\n", "\\n") + '"'
+            b64_pem = base64.b64encode(raw_pem.encode("ascii")).decode("ascii")
+
+            for idx, variant in enumerate((raw_pem, escaped_quoted, b64_pem)):
+                out = Path(tmp) / f"out_{idx}.pem"
+                prepare_signing_key.prepare_key(variant, out, validate=True)
+                mode = stat.S_IMODE(out.stat().st_mode)
+                self.assertEqual(mode, 0o600)
+                self.assertTrue(out.read_text(encoding="ascii").startswith("-----BEGIN"))
+
+            bad_out = Path(tmp) / "bad.pem"
+            for bad in ("", "not-a-key", base64.b64encode(b"hello").decode("ascii")):
+                with self.assertRaises(ValueError):
+                    prepare_signing_key.prepare_key(bad, bad_out, validate=True)
+                self.assertFalse(bad_out.exists())
+
+            enc = Path(tmp) / "enc.pem"
+            subprocess.run(
+                ["openssl", "genrsa", "-aes256", "-passout", "pass:secret", "-out", str(enc), "2048"],
+                check=True,
+                capture_output=True,
+            )
+            enc_out = Path(tmp) / "enc_out.pem"
+            with self.assertRaises(ValueError):
+                prepare_signing_key.prepare_key(enc.read_text(encoding="ascii"), enc_out, validate=True)
+            self.assertFalse(enc_out.exists())
+
+
 class PublishReleaseTests(unittest.TestCase):
-    def test_collect_assets_unsigned_and_signed(self):
+    def test_collect_assets_requires_signed_repodata(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            pkg = out / "ayugram-desktop-7.6.0_1.x86_64.xbps"
+            pkgver = "ayugram-desktop-7.6.0_1"
+            pkg = out / f"{pkgver}.x86_64.xbps"
             pkg.write_bytes(b"xbps")
-            sums = out / "SHA256SUMS"
-            sums.write_text("abc  ayugram-desktop-7.6.0_1.x86_64.xbps\n", encoding="utf-8")
-            self.assertEqual([p.name for p in publish_release.collect_assets(out)], [pkg.name, "SHA256SUMS"])
+            with self.assertRaises(ValueError):
+                publish_release.collect_assets(out, pkgver)
 
             sig = out / f"{pkg.name}.sig2"
             sig.write_bytes(b"sig")
-            self.assertEqual(
-                [p.name for p in publish_release.collect_assets(out)],
-                [pkg.name, sig.name, "SHA256SUMS"],
-            )
-
-            extra = out / "other-1.0_1.x86_64.xbps"
-            extra.write_bytes(b"dup")
             with self.assertRaises(ValueError):
-                publish_release.collect_assets(out)
+                publish_release.collect_assets(out, pkgver)
+
+            repodata = out / "x86_64-repodata"
+            repodata.write_bytes(b"repo")
+            sums = out / "SHA256SUMS"
+            sums.write_text("abc  x\n", encoding="utf-8")
+
+            p, s, r, ordered = publish_release.collect_assets(out, pkgver)
+            self.assertEqual((p, s, r), (pkg, sig, repodata))
+            self.assertEqual([a.name for a in ordered], [pkg.name, sig.name, "x86_64-repodata", "SHA256SUMS"])
+
+    def test_verify_repodata_and_live_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            pkgver = "ayugram-desktop-7.6.0_1"
+            pkg = out / f"{pkgver}.x86_64.xbps"
+            pkg.write_bytes(b"fake-xbps-bytes")
+            sig = out / f"{pkg.name}.sig2"
+            sig.write_bytes(b"fake-sig-bytes")
+            pkg_sha = publish_release.sha256_bytes(pkg.read_bytes())
+
+            signed_meta = {"public-key": b"pk", "signature-by": "owner/repo"}
+            repodata_bytes = make_repodata_zst(
+                {"ayugram-desktop": {"pkgver": pkgver, "filename-sha256": pkg_sha}},
+                meta=signed_meta,
+            )
+            repodata = out / "x86_64-repodata"
+            repodata.write_bytes(repodata_bytes)
+
+            info = publish_release.verify_repodata_bytes(
+                repodata_bytes,
+                expected_pkgver=pkgver,
+                expected_pkg_sha256=pkg_sha,
+            )
+            self.assertEqual(info, {"pkgver": pkgver, "signature_by": "owner/repo"})
+
+            # Unsigned repodata must fail closed.
+            unsigned_bytes = make_repodata_zst(
+                {"ayugram-desktop": {"pkgver": pkgver, "filename-sha256": pkg_sha}},
+                meta={},
+            )
+            with self.assertRaises(ValueError):
+                publish_release.verify_repodata_bytes(
+                    unsigned_bytes,
+                    expected_pkgver=pkgver,
+                    expected_pkg_sha256=pkg_sha,
+                )
+
+            # Live verification retries transient mismatch and passes once bytes match.
+            calls = {"repo": 0}
+
+            def fake_fetch(url: str, *, method: str = "GET", headers=None):
+                if "x86_64-repodata" in url:
+                    calls["repo"] += 1
+                    return (200, b"stale" if calls["repo"] == 1 else repodata_bytes)
+                return (206, b"f")
+
+            verified = publish_release.verify_published_release(
+                repo="owner/Ayugram4Void",
+                tag="xbps-repo",
+                pkg_path=pkg,
+                sig_path=sig,
+                repodata_path=repodata,
+                expected_pkgver=pkgver,
+                attempts=3,
+                sleep_fn=lambda _s: None,
+                fetch_fn=fake_fetch,
+            )
+            self.assertEqual(calls["repo"], 2)
+            self.assertEqual(verified["pkgver"], pkgver)
+
+    def test_superseded_asset_ids_and_release_body(self):
+        existing = [
+            {"id": 1, "name": "ayugram-desktop-7.5.4_1.x86_64.xbps"},
+            {"id": 2, "name": "ayugram-desktop-7.5.4_1.x86_64.xbps.sig2"},
+            {"id": 3, "name": "ayugram-desktop-7.6.0_1.x86_64.xbps"},
+            {"id": 4, "name": "ayugram-desktop-7.6.0_1.x86_64.xbps.sig2"},
+            {"id": 5, "name": "x86_64-repodata"},
+            {"id": 6, "name": "other-tool-1.0_1.x86_64.xbps"},
+        ]
+        keep = {
+            "ayugram-desktop-7.6.0_1.x86_64.xbps",
+            "ayugram-desktop-7.6.0_1.x86_64.xbps.sig2",
+            "x86_64-repodata",
+        }
+        pruned = publish_release.superseded_asset_ids(existing, keep)
+        self.assertEqual(
+            pruned,
+            [
+                ("ayugram-desktop-7.5.4_1.x86_64.xbps", 1),
+                ("ayugram-desktop-7.5.4_1.x86_64.xbps.sig2", 2),
+            ],
+        )
+        body = publish_release.build_release_body("bagaskara815/Ayugram4Void", "xbps-repo", "7.6.0", "1", "abc1234")
+        self.assertIn("https://github.com/bagaskara815/Ayugram4Void/releases/download/xbps-repo", body)
+        self.assertIn("sudo xbps-install -Syu", body)
 
 
 class RepoConventionsTests(unittest.TestCase):
@@ -297,8 +423,17 @@ class RepoConventionsTests(unittest.TestCase):
         self.assertEqual(cfg["version"], 2.1)
         self.assertNotIn("musl", cfg_text)
         self.assertNotIn("binaries", cfg_text)
+        self.assertNotIn("GITHUB_TOKEN", cfg_text)
         self.assertNotIn("git add -A", cfg_text)
         self.assertNotIn("source /tmp/", cfg_text)
+        self.assertIn("GH_TOKEN", cfg_text)
+        self.assertIn("XBPS_PRIVKEY", cfg_text)
+        self.assertIn("xbps-rindex --sign", cfg_text)
+        self.assertIn("xbps-rindex --sign-pkg", cfg_text)
+        self.assertIn("--tag xbps-repo", cfg_text)
+        self.assertIn("xbps-query -R", cfg_text)
+        self.assertIn("openssl", cfg_text)
+
         for job in cfg["jobs"].values():
             for step in job.get("steps", []):
                 if isinstance(step, dict) and "run" in step:
@@ -307,10 +442,10 @@ class RepoConventionsTests(unittest.TestCase):
 
         build_job = cfg["jobs"]["build_and_release"]
         self.assertEqual(build_job["docker"][0]["image"], "ghcr.io/void-linux/void-glibc-full:latest")
-        # Bootstrap tools step must run with /bin/sh before checkout (dash-safe).
         steps = build_job["steps"]
         self.assertEqual(steps[0]["run"]["shell"], "/bin/sh -eu")
         self.assertEqual(steps[1], "checkout")
+        self.assertEqual(steps[2]["run"]["name"], "Preflight credentials and signing key")
 
         ci_jobs = cfg["workflows"]["ci-build"]["jobs"]
         build_entry = next(j["build_and_release"] for j in ci_jobs if isinstance(j, dict) and "build_and_release" in j)

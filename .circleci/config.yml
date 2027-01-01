@@ -17,7 +17,7 @@ parameters:
   build_jobs:
     type: integer
     default: 3
-    description: Explicit parallel compile jobs (never use nproc in Docker executors; it reports host CPUs).
+    description: Explicit parallel compile jobs (never use host CPU auto-detection in Docker executors).
 
 jobs:
   test:
@@ -69,15 +69,15 @@ jobs:
               echo "No updates needed."
               exit 0
             fi
-            if [ -z "${GITHUB_TOKEN:-}" ]; then
-              echo "ERROR: GITHUB_TOKEN (Contents: read/write PAT) is required to push updates." >&2
+            if [ -z "${GH_TOKEN:-}" ]; then
+              echo "ERROR: GH_TOKEN (Contents: read/write PAT) is required to push updates." >&2
               exit 1
             fi
             git config user.name "circleci-update-bot"
             git config user.email "${CIRCLE_PROJECT_USERNAME}@users.noreply.github.com"
             git add srcpkgs/ayugram-desktop/template srcpkgs/ayugram-desktop/dep_versions
             git commit -m "ayugram-desktop: ${version}_${revision} (${summary})"
-            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}.git" HEAD:main
+            git push "https://x-access-token:${GH_TOKEN}@github.com/${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}.git" HEAD:main
 
   build_and_release:
     docker:
@@ -96,10 +96,20 @@ jobs:
             sed -i 's|repo-default|repo-ci|g' /etc/xbps.d/*-repository-*.conf
             xbps-install -Syu xbps || true
             xbps-install -Syu
-            xbps-install -y bash git openssh curl ca-certificates jq tar gzip zstd python3
+            xbps-install -y bash git openssh curl ca-certificates jq tar gzip zstd python3 openssl
             git config --global --add safe.directory '*'
 
       - checkout
+
+      - run:
+          name: Preflight credentials and signing key
+          shell: /bin/bash -eo pipefail
+          command: |
+            : "${GH_TOKEN:?GH_TOKEN project env var is required to publish xbps-repo}"
+            : "${XBPS_PRIVKEY:?XBPS_PRIVKEY project env var is required to sign xbps-repo}"
+            trap 'rm -f /tmp/preflight_priv.pem' EXIT
+            python3 scripts/prepare_signing_key.py /tmp/preflight_priv.pem
+            echo "Preflight passed: GH_TOKEN set and XBPS_PRIVKEY validated."
 
       - restore_cache:
           keys:
@@ -139,40 +149,51 @@ jobs:
             - /work/hostdir/sources
 
       - run:
-          name: Checksum and optionally sign package
+          name: Index, sign, and locally verify xbps repository
           shell: /bin/bash -eo pipefail
           command: |
-            cd /work/out
-            ls -lh
-            sha256sum *.x86_64.xbps > SHA256SUMS
-            cat SHA256SUMS
+            VERSION=$(sed -n 's/^version=//p' srcpkgs/ayugram-desktop/template)
+            REVISION=$(sed -n 's/^revision=//p' srcpkgs/ayugram-desktop/template)
+            EXPECTED_PKGVER="ayugram-desktop-${VERSION}_${REVISION}"
+            SIGNED_BY="${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}"
 
-            if [ -n "${XBPS_PRIV_KEY:-}" ]; then
-              trap 'rm -f /tmp/priv.pem' EXIT
-              printf '%s\n' "${XBPS_PRIV_KEY}" > /tmp/priv.pem
-              chmod 600 /tmp/priv.pem
-              xbps-rindex -S --privkey /tmp/priv.pem /work/out/*.x86_64.xbps
-              rm -f /tmp/priv.pem
-              echo "Signed .x86_64.xbps with detached .sig2"
-            else
-              echo "XBPS_PRIV_KEY not set; keeping package unsigned (SHA256SUMS generated)."
-            fi
+            cd /work/out
+            rm -f *-repodata *.sig2 SHA256SUMS
+            set -- "${EXPECTED_PKGVER}.x86_64.xbps"
+            [ -s "$1" ] || { echo "ERROR: expected package $1 not found" >&2; exit 1; }
+
+            xbps-rindex -a "$1"
+            [ -s x86_64-repodata ] || { echo "ERROR: x86_64-repodata was not created" >&2; exit 1; }
+
+            trap 'rm -f /tmp/xbps_priv.pem' EXIT
+            python3 /work/scripts/prepare_signing_key.py /tmp/xbps_priv.pem
+            xbps-rindex --sign --signedby "${SIGNED_BY}" --privkey /tmp/xbps_priv.pem /work/out
+            xbps-rindex --sign-pkg --privkey /tmp/xbps_priv.pem "/work/out/$1"
+            rm -f /tmp/xbps_priv.pem
+
+            [ -s "$1.sig2" ] || { echo "ERROR: detached signature $1.sig2 missing" >&2; exit 1; }
+            found=$(xbps-query -R --repository=/work/out -p pkgver ayugram-desktop)
+            [ "${found}" = "${EXPECTED_PKGVER}" ] || {
+              echo "ERROR: local repo resolved '${found}', expected '${EXPECTED_PKGVER}'" >&2
+              exit 1
+            }
+
+            sha256sum "$1" "$1.sig2" x86_64-repodata > SHA256SUMS
+            ls -lh
+            cat SHA256SUMS
 
       - store_artifacts:
           path: /work/out
           destination: ayugram-x86_64-glibc
 
       - run:
-          name: Publish GitHub Release
+          name: Publish and verify rolling xbps-repo GitHub Release
           shell: /bin/bash -eo pipefail
           command: |
-            if [ -z "${GITHUB_TOKEN:-}" ]; then
-              echo "WARNING: GITHUB_TOKEN is not set; skipping GitHub Release upload (artifact saved in CircleCI)."
-              exit 0
-            fi
             VERSION=$(sed -n 's/^version=//p' srcpkgs/ayugram-desktop/template)
             REVISION=$(sed -n 's/^revision=//p' srcpkgs/ayugram-desktop/template)
             python3 scripts/publish_release.py \
+              --tag xbps-repo \
               --version "${VERSION}" \
               --revision "${REVISION}" \
               --sha "${CIRCLE_SHA1}" \
