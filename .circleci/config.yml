@@ -1,0 +1,197 @@
+version: 2.1
+
+parameters:
+  check_upstream:
+    type: boolean
+    default: false
+    description: Set true in a CircleCI Scheduled Pipeline to check Void ABI deps and AyuGram releases.
+  sync_rust:
+    type: boolean
+    default: false
+    description: Force re-verification of the 6 Rust dependency commit pins even when version is unchanged.
+  resource_class:
+    type: enum
+    enum: ["large", "xlarge"]
+    default: "large"
+    description: CircleCI Docker resource class (large=4 vCPU/8 GB RAM, xlarge=8 vCPU/16 GB RAM).
+  build_jobs:
+    type: integer
+    default: 3
+    description: Explicit parallel compile jobs (never use nproc in Docker executors; it reports host CPUs).
+
+jobs:
+  test:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Install test dependencies
+          command: |
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd jq
+            python3 -m pip install --quiet pyyaml
+      - run:
+          name: Run pipeline and template tests
+          command: python3 -m unittest discover -s tests -v
+
+  check_upstream:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Install update-check dependencies
+          command: |
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq zstd jq
+      - run:
+          name: Check Void ABI deps and AyuGram release
+          command: |
+            set -euo pipefail
+            EXTRA=""
+            if [ "<< pipeline.parameters.sync_rust >>" = "true" ]; then
+              EXTRA="--sync-rust"
+            fi
+            python3 scripts/check_update.py $EXTRA --write-output /tmp/update.json
+            cat /tmp/update.json
+      - run:
+          name: Commit and push updated template if changed
+          command: |
+            set -euo pipefail
+            changed=$(jq -r '.changed' /tmp/update.json)
+            version=$(jq -r '.version' /tmp/update.json)
+            revision=$(jq -r '.revision' /tmp/update.json)
+            summary=$(jq -r '.summary' /tmp/update.json)
+            if [ "${changed}" != "true" ]; then
+              echo "No updates needed."
+              exit 0
+            fi
+            if [ -z "${GITHUB_TOKEN:-}" ]; then
+              echo "ERROR: GITHUB_TOKEN (Contents: read/write PAT) is required to push updates." >&2
+              exit 1
+            fi
+            git config user.name "circleci-update-bot"
+            git config user.email "${CIRCLE_PROJECT_USERNAME}@users.noreply.github.com"
+            git add srcpkgs/ayugram-desktop/template srcpkgs/ayugram-desktop/dep_versions
+            git commit -m "ayugram-desktop: ${version}_${revision} (${summary})"
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}.git" HEAD:main
+
+  build_and_release:
+    docker:
+      - image: ghcr.io/void-linux/void-glibc-full:latest
+    resource_class: << pipeline.parameters.resource_class >>
+    working_directory: /work
+    environment:
+      BUILD_JOBS: << pipeline.parameters.build_jobs >>
+    steps:
+      - run:
+          name: Bootstrap Void container tools
+          shell: /bin/sh -eu
+          command: |
+            mkdir -p /etc/xbps.d
+            cp /usr/share/xbps.d/*-repository-*.conf /etc/xbps.d/
+            sed -i 's|repo-default|repo-ci|g' /etc/xbps.d/*-repository-*.conf
+            xbps-install -Syu xbps || true
+            xbps-install -Syu
+            xbps-install -y bash git openssh curl ca-certificates jq tar gzip zstd python3
+            git config --global --add safe.directory '*'
+
+      - checkout
+
+      - restore_cache:
+          keys:
+            - v1-sources-{{ checksum "srcpkgs/ayugram-desktop/template" }}
+            - v1-sources-
+
+      - run:
+          name: Prepare void-packages and build AyuGram (x86_64-glibc)
+          shell: /bin/bash -eo pipefail
+          no_output_timeout: 45m
+          command: |
+            rm -rf void-packages out
+            git clone --depth=1 https://github.com/void-linux/void-packages.git void-packages
+            cp -r srcpkgs/ayugram-desktop void-packages/srcpkgs/
+            install -Dm644 scripts/ayugram-deps-guard.sh \
+              void-packages/common/hooks/pre-configure/00-ayugram-deps-guard.sh
+
+            mkdir -p /work/hostdir/sources
+            cd void-packages
+            common/travis/set_mirror.sh
+            {
+              echo "XBPS_ALLOW_CHROOT_BREAKOUT=yes"
+              echo "XBPS_CHROOT_CMD=ethereal"
+              echo "XBPS_MAKEJOBS=${BUILD_JOBS}"
+            } >> etc/conf
+            ln -s / masterdir
+
+            /bin/bash ./xbps-src binary-bootstrap
+            ./xbps-src -j"${BUILD_JOBS}" -H /work/hostdir pkg ayugram-desktop
+
+            mkdir -p /work/out
+            cp /work/hostdir/binpkgs/ayugram-desktop-*.x86_64.xbps /work/out/
+
+      - save_cache:
+          key: v1-sources-{{ checksum "srcpkgs/ayugram-desktop/template" }}
+          paths:
+            - /work/hostdir/sources
+
+      - run:
+          name: Checksum and optionally sign package
+          shell: /bin/bash -eo pipefail
+          command: |
+            cd /work/out
+            ls -lh
+            sha256sum *.x86_64.xbps > SHA256SUMS
+            cat SHA256SUMS
+
+            if [ -n "${XBPS_PRIV_KEY:-}" ]; then
+              trap 'rm -f /tmp/priv.pem' EXIT
+              printf '%s\n' "${XBPS_PRIV_KEY}" > /tmp/priv.pem
+              chmod 600 /tmp/priv.pem
+              xbps-rindex -S --privkey /tmp/priv.pem /work/out/*.x86_64.xbps
+              rm -f /tmp/priv.pem
+              echo "Signed .x86_64.xbps with detached .sig2"
+            else
+              echo "XBPS_PRIV_KEY not set; keeping package unsigned (SHA256SUMS generated)."
+            fi
+
+      - store_artifacts:
+          path: /work/out
+          destination: ayugram-x86_64-glibc
+
+      - run:
+          name: Publish GitHub Release
+          shell: /bin/bash -eo pipefail
+          command: |
+            if [ -z "${GITHUB_TOKEN:-}" ]; then
+              echo "WARNING: GITHUB_TOKEN is not set; skipping GitHub Release upload (artifact saved in CircleCI)."
+              exit 0
+            fi
+            VERSION=$(sed -n 's/^version=//p' srcpkgs/ayugram-desktop/template)
+            REVISION=$(sed -n 's/^revision=//p' srcpkgs/ayugram-desktop/template)
+            python3 scripts/publish_release.py \
+              --version "${VERSION}" \
+              --revision "${REVISION}" \
+              --sha "${CIRCLE_SHA1}" \
+              --assets-dir /work/out
+
+workflows:
+  ci-build:
+    when:
+      not: << pipeline.parameters.check_upstream >>
+    jobs:
+      - test
+      - build_and_release:
+          requires:
+            - test
+          filters:
+            branches:
+              only: main
+
+  scheduled-update:
+    when: << pipeline.parameters.check_upstream >>
+    jobs:
+      - check_upstream

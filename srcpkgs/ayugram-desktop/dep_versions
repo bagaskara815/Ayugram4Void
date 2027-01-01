@@ -1,0 +1,9 @@
+# Tracked Void Linux runtime package versions (exact upstream version, without _rev).
+# Update checks compare these against repo-default.voidlinux.org/current/x86_64-repodata.
+# The xbps-src pre-configure hook compares these against packages installed in the build root.
+abseil-cpp=20250512.1
+ada=3.4.4
+libavcodec6=6.1.6
+libprotobuf-lite=36.2
+libtd=1.8.66
+qt6-core=6.11.2
