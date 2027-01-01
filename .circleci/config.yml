@@ -81,7 +81,7 @@ jobs:
 
   build_and_release:
     docker:
-      - image: ghcr.io/void-linux/void-glibc-full:latest
+      - image: ghcr.io/void-linux/void-buildroot-glibc:latest
     resource_class: << pipeline.parameters.resource_class >>
     working_directory: /work
     environment:
@@ -96,7 +96,7 @@ jobs:
             sed -i 's|repo-default|repo-ci|g' /etc/xbps.d/*-repository-*.conf
             xbps-install -Syu xbps || true
             xbps-install -Syu
-            xbps-install -y bash git openssh curl ca-certificates jq tar gzip zstd python3 openssl
+            xbps-install -y git openssh curl ca-certificates jq tar gzip zstd python3 openssl
             git config --global --add safe.directory '*'
 
       - checkout

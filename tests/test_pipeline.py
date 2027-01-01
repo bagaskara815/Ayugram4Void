@@ -441,9 +441,10 @@ class RepoConventionsTests(unittest.TestCase):
                     self.assertNotIn("nproc", cmd)
 
         build_job = cfg["jobs"]["build_and_release"]
-        self.assertEqual(build_job["docker"][0]["image"], "ghcr.io/void-linux/void-glibc-full:latest")
+        self.assertEqual(build_job["docker"][0]["image"], "ghcr.io/void-linux/void-buildroot-glibc:latest")
         steps = build_job["steps"]
         self.assertEqual(steps[0]["run"]["shell"], "/bin/sh -eu")
+        self.assertNotIn("xbps-install -y bash", steps[0]["run"]["command"])
         self.assertEqual(steps[1], "checkout")
         self.assertEqual(steps[2]["run"]["name"], "Preflight credentials and signing key")
 
