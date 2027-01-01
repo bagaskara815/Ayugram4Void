@@ -1,0 +1,227 @@
+name: Build and publish AyuGram (x86_64-glibc)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'srcpkgs/**'
+      - 'scripts/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      build_jobs:
+        description: Parallel compile jobs (ubuntu-latest has 4 vCPU / 16 GB RAM)
+        required: false
+        default: '4'
+        type: string
+  workflow_call:
+    inputs:
+      build_jobs:
+        required: false
+        default: '4'
+        type: string
+      ref:
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ayugram-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Pipeline unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd jq
+          python3 -m pip install --quiet pyyaml
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  build_and_release:
+    name: Build, sign & publish xbps-repo
+    needs: [test]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
+      GH_TOKEN: ${{ github.token }}
+      XBPS_PRIVKEY: ${{ secrets.XBPS_PRIVKEY }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Preflight credentials and signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?GH_TOKEN is required}"
+          : "${XBPS_PRIVKEY:?XBPS_PRIVKEY repository secret is required to sign xbps-repo}"
+          trap 'rm -f /tmp/preflight_priv.pem' EXIT
+          python3 scripts/prepare_signing_key.py /tmp/preflight_priv.pem
+          echo "Preflight passed: XBPS_PRIVKEY validated."
+
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/boost \
+            /usr/local/julia* \
+            /opt/microsoft || true
+          docker image prune -af >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Cache Void distfiles
+        uses: actions/cache@v6
+        with:
+          path: hostdir/sources
+          key: sources-${{ hashFiles('srcpkgs/ayugram-desktop/template') }}
+          restore-keys: |
+            sources-
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v6
+        with:
+          path: hostdir/cargo
+          key: cargo-${{ hashFiles('srcpkgs/ayugram-desktop/template') }}
+          restore-keys: |
+            cargo-
+
+      - name: Build package in Void buildroot container
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p hostdir/sources hostdir/cargo out
+          cat > ci-build.sh <<'EOF'
+          set -euo pipefail
+          mkdir -p /etc/xbps.d
+          cp /usr/share/xbps.d/*-repository-*.conf /etc/xbps.d/
+          sed -i 's|repo-default|repo-ci|g' /etc/xbps.d/*-repository-*.conf
+          xbps-install -Syu xbps || true
+          xbps-install -Syu
+          xbps-install -y git curl tar gzip zstd python3 patch
+          command -v patch && patch --version
+          for tool in patch diff file make awk gcc; do
+            command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: missing required build tool: $tool" >&2; exit 1; }
+          done
+          git config --global --add safe.directory '*'
+
+          trap 'chown -R "${HOST_UID}:${HOST_GID}" /work/hostdir/sources /work/hostdir/cargo /work/out 2>/dev/null || true' EXIT
+
+          cd /work
+          rm -rf void-packages out/*
+          git clone --depth=1 https://github.com/void-linux/void-packages.git void-packages
+          cp -r srcpkgs/ayugram-desktop void-packages/srcpkgs/
+          install -Dm644 scripts/ayugram-deps-guard.sh \
+            void-packages/common/hooks/pre-configure/00-ayugram-deps-guard.sh
+
+          cd void-packages
+          common/travis/set_mirror.sh
+          {
+            echo "XBPS_ALLOW_CHROOT_BREAKOUT=yes"
+            echo "XBPS_CHROOT_CMD=ethereal"
+            echo "XBPS_MAKEJOBS=${BUILD_JOBS}"
+          } >> etc/conf
+          ln -s / masterdir
+
+          /bin/bash ./xbps-src binary-bootstrap
+          ./xbps-src -j"${BUILD_JOBS}" -H /work/hostdir pkg ayugram-desktop
+
+          mkdir -p /work/out
+          cp /work/hostdir/binpkgs/ayugram-desktop-*.x86_64.xbps /work/out/
+          ls -lh /work/out/
+          EOF
+
+          # Signing key is intentionally NOT passed to the build container.
+          docker run --rm \
+            -e "BUILD_JOBS=${BUILD_JOBS}" \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            -v "$PWD":/work -w /work \
+            ghcr.io/void-linux/void-buildroot-glibc:latest \
+            /bin/bash /work/ci-build.sh
+          sudo rm -rf void-packages ci-build.sh
+
+      - name: Index, sign, and locally verify xbps repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version=//p' srcpkgs/ayugram-desktop/template)
+          REVISION=$(sed -n 's/^revision=//p' srcpkgs/ayugram-desktop/template)
+          EXPECTED_PKGVER="ayugram-desktop-${VERSION}_${REVISION}"
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE" ci-sign.sh' EXIT
+          python3 scripts/prepare_signing_key.py "$KEY_FILE"
+
+          cat > ci-sign.sh <<'EOF'
+          set -euo pipefail
+          cd /work/out
+          rm -f *-repodata *.sig2 SHA256SUMS
+          set -- "${EXPECTED_PKGVER}.x86_64.xbps"
+          [ -s "$1" ] || { echo "ERROR: expected package $1 not found" >&2; exit 1; }
+
+          xbps-rindex -a "$1"
+          [ -s x86_64-repodata ] || { echo "ERROR: x86_64-repodata was not created" >&2; exit 1; }
+
+          xbps-rindex --sign --signedby "${SIGNED_BY}" --privkey /signing_key /work/out
+          xbps-rindex --sign-pkg --privkey /signing_key "/work/out/$1"
+
+          [ -s "$1.sig2" ] || { echo "ERROR: detached signature $1.sig2 missing" >&2; exit 1; }
+          found=$(xbps-query -R --repository=/work/out -p pkgver ayugram-desktop)
+          [ "${found}" = "${EXPECTED_PKGVER}" ] || {
+            echo "ERROR: local repo resolved '${found}', expected '${EXPECTED_PKGVER}'" >&2
+            exit 1
+          }
+
+          sha256sum "$1" "$1.sig2" x86_64-repodata > SHA256SUMS
+          chown "${HOST_UID}:${HOST_GID}" /work/out/*
+          ls -lh
+          cat SHA256SUMS
+          EOF
+
+          docker run --rm \
+            -e "EXPECTED_PKGVER=${EXPECTED_PKGVER}" \
+            -e "SIGNED_BY=${GITHUB_REPOSITORY}" \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            -v "$PWD":/work -w /work \
+            -v "${KEY_FILE}":/signing_key:ro \
+            ghcr.io/void-linux/void-buildroot-glibc:latest \
+            /bin/bash /work/ci-sign.sh
+
+      - name: Publish and verify rolling xbps-repo GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(sed -n 's/^version=//p' srcpkgs/ayugram-desktop/template)
+          REVISION=$(sed -n 's/^revision=//p' srcpkgs/ayugram-desktop/template)
+          BUILD_SHA=$(git rev-parse HEAD)
+          python3 scripts/publish_release.py \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag xbps-repo \
+            --version "${VERSION}" \
+            --revision "${REVISION}" \
+            --sha "${BUILD_SHA}" \
+            --assets-dir out

@@ -417,43 +417,42 @@ class RepoConventionsTests(unittest.TestCase):
         self.assertTrue((ROOT / "srcpkgs/ayugram-desktop/patches/fix-musl-x32-syscall-bit.patch").is_file())
         self.assertTrue((ROOT / "srcpkgs/ayugram-desktop/patches/widget-helper-cross.patch").is_file())
 
-    def test_circleci_config_and_no_github_actions(self):
-        self.assertFalse((ROOT / ".github/workflows").exists())
-        cfg_text = (ROOT / ".circleci/config.yml").read_text(encoding="utf-8")
-        cfg = yaml.safe_load(cfg_text)
-        self.assertEqual(cfg["version"], 2.1)
-        self.assertNotIn("musl", cfg_text)
-        self.assertNotIn("binaries", cfg_text)
-        self.assertNotIn("GITHUB_TOKEN", cfg_text)
-        self.assertNotIn("git add -A", cfg_text)
-        self.assertNotIn("source /tmp/", cfg_text)
-        self.assertIn("GH_TOKEN", cfg_text)
-        self.assertIn("XBPS_PRIVKEY", cfg_text)
-        self.assertIn("xbps-rindex --sign", cfg_text)
-        self.assertIn("xbps-rindex --sign-pkg", cfg_text)
-        self.assertIn("--tag xbps-repo", cfg_text)
-        self.assertIn("xbps-query -R", cfg_text)
-        self.assertIn("openssl", cfg_text)
+    def test_github_actions_workflows_and_no_circleci(self):
+        self.assertFalse((ROOT / ".circleci").exists())
+        build_text = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        update_text = (ROOT / ".github/workflows/update.yml").read_text(encoding="utf-8")
+        build_cfg = yaml.safe_load(build_text)
+        update_cfg = yaml.safe_load(update_text)
 
-        for job in cfg["jobs"].values():
-            for step in job.get("steps", []):
-                if isinstance(step, dict) and "run" in step:
-                    cmd = step["run"]["command"] if isinstance(step["run"], dict) else step["run"]
-                    self.assertNotIn("nproc", cmd)
+        self.assertNotIn("musl", build_text)
+        self.assertNotIn("binaries", build_text)
+        self.assertNotIn("upload-artifact", build_text)
+        self.assertNotIn("secrets.BOT_PAT", update_text)
+        self.assertNotIn("git add -A", update_text)
 
-        build_job = cfg["jobs"]["build_and_release"]
-        self.assertEqual(build_job["docker"][0]["image"], "ghcr.io/void-linux/void-buildroot-glibc:latest")
-        steps = build_job["steps"]
-        self.assertEqual(steps[0]["run"]["shell"], "/bin/sh -eu")
-        self.assertNotIn("xbps-install -y bash", steps[0]["run"]["command"])
-        self.assertIn("patch --version", steps[0]["run"]["command"])
-        self.assertEqual(steps[1], "checkout")
-        self.assertEqual(steps[2]["run"]["name"], "Preflight credentials and signing key")
+        build_triggers = build_cfg.get("on", build_cfg.get(True))
+        self.assertEqual(set(build_triggers), {"push", "workflow_dispatch", "workflow_call"})
+        build_job = build_cfg["jobs"]["build_and_release"]
+        self.assertEqual(build_job["runs-on"], "ubuntu-latest")
+        self.assertEqual(build_job["timeout-minutes"], 240)
+        self.assertEqual(build_job["needs"], ["test"])
+        self.assertIn("ghcr.io/void-linux/void-buildroot-glibc:latest", build_text)
+        self.assertIn("patch --version", build_text)
+        self.assertNotIn("xbps-install -y bash", build_text)
+        self.assertIn("xbps-rindex --sign", build_text)
+        self.assertIn("xbps-rindex --sign-pkg", build_text)
+        self.assertIn("--tag xbps-repo", build_text)
+        self.assertIn("xbps-query -R", build_text)
+        self.assertIn("Free runner disk space", build_text)
 
-        ci_jobs = cfg["workflows"]["ci-build"]["jobs"]
-        build_entry = next(j["build_and_release"] for j in ci_jobs if isinstance(j, dict) and "build_and_release" in j)
-        self.assertEqual(build_entry["requires"], ["test"])
-        self.assertEqual(build_entry["filters"]["branches"]["only"], "main")
+        update_triggers = update_cfg.get("on", update_cfg.get(True))
+        self.assertEqual(set(update_triggers), {"schedule", "workflow_dispatch"})
+        self.assertEqual(update_cfg["jobs"]["trigger_build"]["uses"], "./.github/workflows/build.yml")
+        self.assertEqual(
+            update_cfg["jobs"]["trigger_build"]["with"]["ref"],
+            "${{ needs.bump.outputs.commit_sha }}",
+        )
+        self.assertIn("commit_sha=$(git rev-parse HEAD)", update_text)
 
 
 if __name__ == "__main__":
